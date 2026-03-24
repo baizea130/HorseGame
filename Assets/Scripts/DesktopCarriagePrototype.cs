@@ -30,20 +30,21 @@ public class DesktopCarriagePrototype : MonoBehaviour
     public float releaseRampDownRate = 1.2f;
 
     [Header("Carriage Motion")]
-    public float maxForwardSpeed = 8f;
+    public float maxForwardSpeed = 4f;
     public float maxBackwardSpeed = 3.5f;
     public float maxLateralWalkSpeed = 4f;
-    public float accel = 6f;
-    public float decel = 8f;
+    public float accel = 4f;
+    public float decel = 4f;
     public float turnSpeed = 40f;
     public float singleHorseSpeedFactor = 0.45f;
     public float disobedientDragFactor = 0.35f;
 
     [Header("Horse Stability")]
     public bool disableHorseRootMotion = true;
-    public bool keepHorseLocalAnchored = false;
+    public bool keepHorseLocalAnchored = true;
     public float horseSnapDistance = 0.35f;
     public float horseAnchorLerpSpeed = 10f;
+    public bool calibrateHorseLocalRotation = true;
     public bool keepHorseRootRotationZero = true;
     public bool calibrateRootOnlyWhenStopped = true;
     public float rootCalibrateLerpSpeed = 12f;
@@ -125,9 +126,9 @@ public class DesktopCarriagePrototype : MonoBehaviour
 
     private void Awake()
     {
-        // 临时排查闪回: 关闭所有校准，脚本不再修改马的本地位置/旋转。
-        keepHorseLocalAnchored = false;
-        keepHorseRootRotationZero = false;
+        // 运行时强制启用本地锚定，避免旧场景中的序列化值仍为 false 导致校准不生效。
+        keepHorseLocalAnchored = true;
+        calibrateHorseLocalRotation = true;
 
         if (autoResolveHorseReferences)
         {
@@ -296,8 +297,8 @@ public class DesktopCarriagePrototype : MonoBehaviour
 
     private void LateUpdate()
     {
-        // 排查期禁用全部校准，避免任何Transform回拉。
-        // CalibrateHorseRootRotation();
+        CalibrateHorseLocalPose();
+        CalibrateHorseRootRotation();
     }
 
     private void ApplyTeamDisobedienceLock()
@@ -633,12 +634,26 @@ public class DesktopCarriagePrototype : MonoBehaviour
 
         if (leftHorseRoot == null && leftHorseAnimator != null)
         {
-            leftHorseRoot = leftHorseAnimator.transform;
+            leftHorseRoot = ResolveHorseRootTransform(leftHorseAnimator);
         }
 
         if (rightHorseRoot == null && rightHorseAnimator != null)
         {
-            rightHorseRoot = rightHorseAnimator.transform;
+            rightHorseRoot = ResolveHorseRootTransform(rightHorseAnimator);
+        }
+
+        // 若左右解析到了同一个root，会互相覆盖校准目标，直接回退到各自Animator节点。
+        if (leftHorseRoot != null && rightHorseRoot != null && leftHorseRoot == rightHorseRoot)
+        {
+            if (leftHorseAnimator != null)
+            {
+                leftHorseRoot = leftHorseAnimator.transform;
+            }
+
+            if (rightHorseAnimator != null)
+            {
+                rightHorseRoot = rightHorseAnimator.transform;
+            }
         }
 
         if (leftHorseAnimator != null && rightHorseAnimator != null)
@@ -665,9 +680,31 @@ public class DesktopCarriagePrototype : MonoBehaviour
         _hasAnchors = true;
     }
 
+    private Transform ResolveHorseRootTransform(Animator animator)
+    {
+        if (animator == null)
+        {
+            return null;
+        }
+
+        Transform t = animator.transform;
+        while (t != null && t.parent != null && t.parent != transform)
+        {
+            t = t.parent;
+        }
+
+        // 优先返回挂在本脚本对象下的直接子节点；若不存在则回退到Animator节点。
+        return t != null && t.parent == transform ? t : animator.transform;
+    }
+
     private void CalibrateHorseLocalPose()
     {
         if (!keepHorseLocalAnchored)
+        {
+            return;
+        }
+
+        if (leftHorseRoot == null || rightHorseRoot == null || leftHorseRoot == rightHorseRoot)
         {
             return;
         }
@@ -682,41 +719,49 @@ public class DesktopCarriagePrototype : MonoBehaviour
             return;
         }
 
-        CalibrateOneHorse(leftHorseRoot, _leftAnchorLocalPos, _leftAnchorLocalRot);
-        CalibrateOneHorse(rightHorseRoot, _rightAnchorLocalPos, _rightAnchorLocalRot);
+        // 双马约束: 仅X互为相反数，其他分量强制跟随右马。
+        float mirrorAbsX = Mathf.Abs(_rightAnchorLocalPos.x);
+        float sharedY = _rightAnchorLocalPos.y;
+        float sharedZ = _rightAnchorLocalPos.z;
+
+        bool leftIsNegativeX = _leftAnchorLocalPos.x <= _rightAnchorLocalPos.x;
+        float leftX = leftIsNegativeX ? -mirrorAbsX : mirrorAbsX;
+        float rightX = -leftX;
+
+        Vector3 leftTargetPos = new Vector3(leftX, sharedY, sharedZ);
+        Vector3 rightTargetPos = new Vector3(rightX, sharedY, sharedZ);
+        Quaternion sharedRot = _rightAnchorLocalRot;
+
+        CalibrateOneHorse(leftHorseRoot, leftTargetPos, sharedRot, calibrateHorseLocalRotation);
+        CalibrateOneHorse(rightHorseRoot, rightTargetPos, sharedRot, calibrateHorseLocalRotation);
     }
 
-    private void CalibrateOneHorse(Transform horseRoot, Vector3 targetLocalPos, Quaternion targetLocalRot)
+    private void CalibrateOneHorse(Transform horseRoot, Vector3 targetLocalPos, Quaternion targetLocalRot, bool calibrateRotation)
     {
         if (horseRoot == null)
         {
             return;
         }
 
-        float dist = Vector3.Distance(horseRoot.localPosition, targetLocalPos);
-        if (dist > horseSnapDistance)
+        horseRoot.localPosition = targetLocalPos;
+
+        if (!calibrateRotation)
         {
-            horseRoot.localPosition = targetLocalPos;
-        }
-        else
-        {
-            horseRoot.localPosition = Vector3.Lerp(
-                horseRoot.localPosition,
-                targetLocalPos,
-                horseAnchorLerpSpeed * Time.deltaTime
-            );
+            return;
         }
 
-        horseRoot.localRotation = Quaternion.Slerp(
-            horseRoot.localRotation,
-            targetLocalRot,
-            horseAnchorLerpSpeed * Time.deltaTime
-        );
+        horseRoot.localRotation = targetLocalRot;
     }
 
     private void CalibrateHorseRootRotation()
     {
         if (!keepHorseRootRotationZero)
+        {
+            return;
+        }
+
+        // 与本地锚定旋转校准共存时会互相拉扯，导致抽搐。
+        if (keepHorseLocalAnchored)
         {
             return;
         }
